@@ -49,7 +49,7 @@ First start fetches the dataset from Wikipedia (about a minute), then everything
 | J K, Shift+↓/↑ | Scroll the article one line |
 | Space, PgUp/PgDn | Scroll the article one page |
 | g G | Top / bottom of the article |
-| / | Find an element (name, symbol, or atomic number) |
+| / | Find an element (name, symbol, or atomic number), or a part of the table (noble gases, d-block, group 17) |
 | i | This element's isotopes, in the chart of the nuclides |
 | c | Ask Claude about this element (follow-ups keep context) |
 | Ctrl-A | A full Claude session about what is on screen, as in every Fe₂O₃ app |
@@ -63,10 +63,14 @@ First start fetches the dataset from Wikipedia (about a minute), then everything
 ## CLI
 
 ```
-elements [ELEMENT] [--fetch]
+elements [ELEMENT] [--find TEXT] [--fetch]
+elements --png FILE [--find TEXT] [--size 120x50]
 ```
 
-`ELEMENT` starts at (or, when piped, prints) that element — by name, symbol, or atomic number. `--fetch` rebuilds the local dataset.
+- `ELEMENT` starts at (or, when piped, prints) that element — by name, symbol, or atomic number
+- `--find TEXT` opens on what `/` finds: an element by name, symbol or number (`H`, `carbon`, `26`), or a part of the table: a category (`noble gases`, `alkali metals`, `lanthanides`), a block (`d-block`) or a group (`group 17`, `halogens`). A part stays lit and the rest of the table dims until you move. With nothing found it opens as usual and says so
+- `--png FILE` writes the table as a picture and exits; no terminal needed. The element or the part is lit, and a card in the gap over the transition metals names it. `--size` is the picture in character cells of 10×20 pixels (default `120x50`; `160x45` makes 1600×900, 16:9)
+- `--fetch` rebuilds the local dataset
 
 ## Data
 

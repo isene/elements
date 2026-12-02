@@ -1,6 +1,6 @@
 [package]
 name = "elements"
-version = "0.1.16"
+version = "0.2.0"
 edition = "2021"
 authors = ["Geir Isene <g@isene.com>"]
 description = "Periodic table explorer with full Wikipedia article for every element (and the hypothesized ones). Part of the Fe2O3 suite, built on crust."
@@ -9,6 +9,7 @@ repository = "https://github.com/isene/elements"
 
 [dependencies]
 crust = { version = "0.1", path = "../crust", package = "fe2o3-crust" }
+glow = { version = "0.1", path = "../glow", package = "fe2o3-glow" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 ureq = { version = "2", features = ["tls", "json"] }

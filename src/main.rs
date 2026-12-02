@@ -12,6 +12,7 @@
 
 mod data;
 mod fetch;
+mod picture;
 
 use crust::style;
 use crust::{Crust, Cursor, Input, Pane};
@@ -65,22 +66,41 @@ struct App {
     /// Q&A turns with Claude about the selected element. Cleared when the
     /// selection moves, so each element gets its own conversation.
     chat: Vec<(String, String)>,
+    /// A part of the table a search named: it stays lit, and the rest
+    /// dims, until the selection moves.
+    lit: Option<Part>,
 }
 
 fn main() {
     let mut force_fetch = false;
     let mut start: Option<String> = None;
-    for a in std::env::args().skip(1) {
+    let (mut query, mut png, mut size) = (None, None, None);
+    let mut args = std::env::args().skip(1);
+    while let Some(a) = args.next() {
         match a.as_str() {
             "--fetch" => force_fetch = true,
+            "--find" => query = args.next(),
+            "--size" => size = args.next(),
+            "--png" => match args.next() {
+                Some(f) => png = Some(f),
+                None => {
+                    eprintln!("elements: --png needs a file name");
+                    std::process::exit(2);
+                }
+            },
             "-h" | "--help" => {
                 println!("elements — periodic table explorer (Fe2O3 suite)");
                 println!();
-                println!("Usage: elements [ELEMENT] [--fetch]");
+                println!("Usage: elements [ELEMENT] [--find TEXT] [--fetch]");
+                println!("       elements --png FILE [--find TEXT] [--size 120x50]");
                 println!();
-                println!("  ELEMENT     start at an element (name, symbol, or atomic number)");
-                println!("  --fetch     rebuild the local dataset from Wikipedia");
-                println!("  -v          print version");
+                println!("  ELEMENT       start at an element (name, symbol, or atomic number)");
+                println!("  --find TEXT   open on what / finds: an element, or a part of the table");
+                println!("                (noble gases, alkali metals, d-block, group 17, halogens)");
+                println!("  --png FILE    write the table as a picture, with what --find names lit, and exit");
+                println!("  --size CxR    the picture in character cells of 10x20 pixels (default 120x50)");
+                println!("  --fetch       rebuild the local dataset from Wikipedia");
+                println!("  -v            print version");
                 println!();
                 println!("Data is fetched once from Wikipedia and cached at ~/.elements/elements.json.");
                 return;
@@ -153,6 +173,31 @@ fn main() {
             }
         }
     }
+    // --find goes where / goes. With nothing found the table opens as
+    // usual and says so.
+    let mut lit = None;
+    let mut note = None;
+    if let Some(q) = query.as_deref().filter(|q| !q.trim().is_empty()) {
+        match seek(&els, q) {
+            Some((i, part)) => {
+                sel = i;
+                lit = part;
+            }
+            None => note = Some(format!("no match for {}", q.trim())),
+        }
+    }
+    if let Some(out) = png {
+        if let Some(n) = note {
+            eprintln!("elements: {n}");
+            std::process::exit(2);
+        }
+        let (c, r) = picture::cells(size.as_deref());
+        if let Err(e) = std::fs::write(&out, picture::png(&els, sel, lit, c, r)) {
+            eprintln!("elements: {out}: {e}");
+            std::process::exit(1);
+        }
+        return;
+    }
 
     // Not a terminal (piped / scripted): print the element as plain text
     // instead of entering the TUI — `elements iron | less` just works.
@@ -180,6 +225,7 @@ fn main() {
         view: View::Article,
         menu_ix: 0,
         chat: Vec::new(),
+        lit,
     };
 
     Crust::init();
@@ -190,6 +236,11 @@ fn main() {
     status.scroll = false;
 
     draw_all(&app, &mut detail, &mut status, cols, rows);
+    if let Some(n) = note {
+        status.say(&style::rgb(&n, Some(ERR_RGB), None, ""));
+    } else if let Some(p) = app.lit {
+        status.say(&part_note(&app.els, p));
+    }
 
     loop {
         let key = match Input::getchr(None) {
@@ -300,10 +351,14 @@ fn main() {
                 let q = status.ask_or_cancel("Find (name, symbol, or number): ", "");
                 print!("{}", Cursor::hide_seq());
                 std::io::stdout().flush().ok();
-                match q.as_deref().map(|q| find(&app.els, q)) {
-                    Some(Some(i)) => {
+                match q.as_deref().map(|q| seek(&app.els, q)) {
+                    Some(Some((i, part))) => {
                         select(&mut app, i, &mut detail, cols);
-                        status.say(&help_line());
+                        if app.lit != part {
+                            app.lit = part;
+                            draw_grid(&app, cols);
+                        }
+                        status.say(&part.map_or_else(help_line, |p| part_note(&app.els, p)));
                     }
                     Some(None) => status.say(&style::rgb("no match", Some(ERR_RGB), None, "")),
                     None => status.say(&help_line()),
@@ -446,6 +501,76 @@ fn find(els: &[Element], q: &str) -> Option<usize> {
         .or_else(|| els.iter().position(|e| e.name.to_lowercase().contains(&ql)))
 }
 
+/// What `/` and `--find` go to: an element by number, symbol or name,
+/// else a part of the table, opened on its first element.
+fn seek(els: &[Element], q: &str) -> Option<(usize, Option<Part>)> {
+    if let Some(i) = find(els, q) {
+        return Some((i, None));
+    }
+    let p = Part::parse(q)?;
+    els.iter().position(|e| p.holds(e)).map(|i| (i, Some(p)))
+}
+
+/// The categories by name, in CAT_LEGEND's order, for a search.
+const CAT_NAMES: [&str; 9] = [
+    "alkali metal", "alkaline earth metal", "transition metal", "post-transition metal",
+    "metalloid", "nonmetal", "noble gas", "lanthanide", "actinide",
+];
+
+/// A part of the table a search can name.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Part {
+    /// An index into CAT_NAMES.
+    Cat(usize),
+    Block(char),
+    Group(u32),
+}
+
+impl Part {
+    /// "noble gases", "alkali metal", "d-block", "group 17", "halogens".
+    fn parse(q: &str) -> Option<Part> {
+        let q = q.trim().to_lowercase();
+        if let Some(i) = CAT_NAMES.iter().position(|n| q == *n || q == plural(n)) {
+            return Some(Part::Cat(i));
+        }
+        if let Some(b) = q.strip_suffix("block").map(|b| b.trim_end_matches(['-', ' '])) {
+            return b.chars().next().filter(|c| b.len() == 1 && "spdfg".contains(*c)).map(Part::Block);
+        }
+        if q == "halogen" || q == "halogens" {
+            return Some(Part::Group(17));
+        }
+        let g: u32 = q.strip_prefix("group")?.trim().parse().ok()?;
+        (1..=18).contains(&g).then_some(Part::Group(g))
+    }
+
+    fn holds(&self, e: &Element) -> bool {
+        match *self {
+            Part::Cat(i) => cat_idx(&e.category) == i,
+            Part::Block(b) => e.block.len() == 1 && e.block.starts_with(b),
+            // The two rows under the table sit in no group of their own.
+            Part::Group(g) => e.xpos == g && e.ypos <= 8,
+        }
+    }
+
+    fn name(&self) -> String {
+        match *self {
+            Part::Cat(i) => plural(CAT_NAMES[i]),
+            Part::Block(b) => format!("{b}-block"),
+            Part::Group(g) => format!("group {g}"),
+        }
+    }
+}
+
+fn plural(n: &str) -> String {
+    if n.ends_with('s') { format!("{n}es") } else { format!("{n}s") }
+}
+
+/// "noble gases: He Ne Ar Kr Xe Rn Og", for the status line.
+fn part_note(els: &[Element], p: Part) -> String {
+    let syms: Vec<&str> = els.iter().filter(|e| p.holds(e)).map(|e| e.symbol.as_str()).collect();
+    format!("{}: {}", p.name(), syms.join(" "))
+}
+
 /// Walk vertically from the selected cell until another element is hit in
 /// the same column (the table has gaps), or stay put at the edge.
 fn moved(app: &App, dy: i32) -> usize {
@@ -472,6 +597,7 @@ fn select(app: &mut App, new: usize, detail: &mut Pane, cols: u16) {
     }
     if new != app.sel {
         app.chat.clear(); // each element gets its own conversation
+        app.lit = None;
     }
     app.sel = new;
     app.view = View::Article;
@@ -483,29 +609,25 @@ fn select(app: &mut App, new: usize, detail: &mut Pane, cols: u16) {
 
 // ─────────────────────────── color modes ─────────────────────────────
 
-fn cat_rgb(cat: &str) -> (u8, u8, u8) {
+/// Which CAT_LEGEND entry a category is. Post-transition goes before
+/// transition, since the one name holds the other.
+fn cat_idx(cat: &str) -> usize {
     let c = cat.to_ascii_lowercase();
-    if c.contains("alkali metal") {
-        (255, 99, 71)
-    } else if c.contains("alkaline earth") {
-        (255, 165, 0)
-    } else if c.contains("post-transition") {
-        (120, 220, 120)
-    } else if c.contains("transition metal") {
-        (255, 208, 0)
-    } else if c.contains("metalloid") {
-        (0, 206, 209)
-    } else if c.contains("nonmetal") {
-        (100, 150, 255)
-    } else if c.contains("noble gas") {
-        (190, 120, 255)
-    } else if c.contains("lanthanide") {
-        (255, 121, 198)
-    } else if c.contains("actinide") {
-        (240, 90, 150)
-    } else {
-        (150, 150, 150) // unknown / hypothetical
-    }
+    let order = [
+        ("alkali metal", 0), ("alkaline earth", 1), ("post-transition", 3), ("transition metal", 2),
+        ("metalloid", 4), ("nonmetal", 5), ("noble gas", 6), ("lanthanide", 7), ("actinide", 8),
+    ];
+    order.iter().find(|(n, _)| c.contains(n)).map_or(9, |(_, i)| *i) // 9: unknown / hypothetical
+}
+
+fn cat_rgb(cat: &str) -> (u8, u8, u8) {
+    CAT_LEGEND[cat_idx(cat)].1
+}
+
+/// A colour `k` of the way from black, for what is not lit.
+fn shade(c: (u8, u8, u8), k: f64) -> (u8, u8, u8) {
+    let f = |v: u8| (v as f64 * k).round() as u8;
+    (f(c.0), f(c.1), f(c.2))
 }
 
 const CAT_LEGEND: [(&str, (u8, u8, u8)); 10] = [
@@ -850,7 +972,11 @@ fn draw_grid(app: &App, cols: u16) {
         };
         for (i, e) in app.els.iter().enumerate() {
             let col = GRID_X0 + (e.xpos as u16 - 1) * CELL_W;
-            let (r, g, b) = cell_rgb(e, app.mode, mm, app.temp_k, app.year);
+            let mut rgb = cell_rgb(e, app.mode, mm, app.temp_k, app.year);
+            if app.lit.is_some_and(|p| !p.holds(e)) {
+                rgb = shade(rgb, 0.35);
+            }
+            let (r, g, b) = rgb;
             s.push_str(&move_to(grid_row(e.ypos), col));
             if i == app.sel {
                 s.push_str(&style::rgb(&format!("{:<3}", e.symbol), Some((r, g, b)), None, "br"));
@@ -1012,7 +1138,8 @@ fn help_text() -> String {
          \x20 J K / Shift-↓ ↑     scroll the article one line\n\
          \x20 Space, PgDn/PgUp    scroll the article one page\n\
          \x20 g G                 top / bottom of the article\n\
-         \x20 /                   find an element (name, symbol, or atomic number)\n\
+         \x20 /                   find an element (name, symbol, or atomic number), or a\n\
+         \x20                     part of the table: noble gases, d-block, group 17\n\
          \x20 c                   ask Claude about this element (follow-ups keep context)\n\
          \x20 Ctrl-A              a full Claude session about what is on screen\n\
          \x20 C                   toggle the Claude conversation view\n\
@@ -1384,4 +1511,56 @@ fn chat_text(app: &App) -> String {
     }
     s.push_str(&format!("{}\n", style::dim("c: ask a follow-up · ESC: back to the article")));
     s
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn el(number: u32, symbol: &str, name: &str, category: &str, block: &str, xpos: u32, ypos: u32) -> Element {
+        Element {
+            number, symbol: symbol.into(), name: name.into(), category: category.into(),
+            block: block.into(), xpos, ypos, ..Default::default()
+        }
+    }
+
+    fn table() -> Vec<Element> {
+        vec![
+            el(1, "H", "Hydrogen", "diatomic nonmetal", "s", 1, 1),
+            el(2, "He", "Helium", "noble gas", "s", 18, 1),
+            el(3, "Li", "Lithium", "alkali metal", "s", 1, 2),
+            el(9, "F", "Fluorine", "diatomic nonmetal", "p", 17, 2),
+            el(26, "Fe", "Iron", "transition metal", "d", 8, 4),
+            el(31, "Ga", "Gallium", "post-transition metal", "p", 13, 4),
+            el(57, "La", "Lanthanum", "lanthanide", "f", 3, 9),
+            el(79, "Au", "Gold", "transition metal", "d", 11, 6),
+        ]
+    }
+
+    #[test]
+    fn a_search_finds_an_element_by_number_symbol_or_name() {
+        let t = table();
+        assert_eq!(seek(&t, "26"), Some((4, None)));
+        assert_eq!(seek(&t, "Au"), Some((7, None)));
+        assert_eq!(seek(&t, "gold"), Some((7, None)));
+        assert_eq!(seek(&t, "  H "), Some((0, None)));
+        assert_eq!(seek(&t, "unobtainium"), None);
+    }
+
+    #[test]
+    fn a_search_finds_a_part_of_the_table() {
+        let t = table();
+        assert_eq!(seek(&t, "noble gases"), Some((1, Some(Part::Cat(6)))));
+        assert_eq!(seek(&t, "Alkali metals"), Some((2, Some(Part::Cat(0)))));
+        assert_eq!(seek(&t, "d-block"), Some((4, Some(Part::Block('d')))));
+        assert_eq!(seek(&t, "f block"), Some((6, Some(Part::Block('f')))));
+        assert_eq!(seek(&t, "halogens"), Some((3, Some(Part::Group(17)))));
+        assert_eq!(seek(&t, "group 1"), Some((0, Some(Part::Group(1)))));
+        assert_eq!(Part::parse("group 19"), None);
+        // Gallium is post-transition, so not lit with the transition metals.
+        let tm = Part::parse("transition metals").unwrap();
+        assert_eq!(t.iter().filter(|e| tm.holds(e)).count(), 2);
+        // Lanthanum sits in the row below, in no group.
+        assert!(!Part::Group(3).holds(&t[6]));
+    }
 }
